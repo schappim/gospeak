@@ -374,3 +374,27 @@ func TestRelay_CheckReportsAFreshMarker(t *testing.T) {
 		}
 	}
 }
+
+func TestRelay_ClipNamesCarryTheLabel(t *testing.T) {
+	bucket := newFakeBucket()
+	bucket.collect = true
+	bucket.put(relayListeningKey, time.Second)
+	config, _ := relayHarness(t, bucket)
+	echoSpeech(t)
+
+	code, stderr := runCLI(t, []string{"--config", config, "--relay-label", "Little Bird.Pro", "The upload now retries."}, "", envMap(relayEnv))
+	if code != 0 || len(bucket.taken) != 1 {
+		t.Fatalf("code=%d taken=%v stderr=%q", code, bucket.taken, stderr)
+	}
+	if !strings.Contains(bucket.taken[0], ".little-bird-pro-000.mp3=") {
+		t.Fatalf("clip name %q does not carry the label", bucket.taken[0])
+	}
+}
+
+func TestRelayLabel_KeepsOnlyWhatIsSafeInAName(t *testing.T) {
+	for in, want := range map[string]string{"keyboard": "keyboard", "struth2-main": "struth2-main", " My App! ": "my-app", "a.b/c": "a-b-c", "": ""} {
+		if got := relayLabel(in); got != want {
+			t.Errorf("relayLabel(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

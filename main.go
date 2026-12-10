@@ -326,6 +326,7 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 		local           bool
 		relayOnly       bool
 		relayCheck      string
+		relayLabelFlag  string
 		noConfig        bool
 	)
 
@@ -358,6 +359,7 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 	fs.StringVar(&configFile, "config", "", "Path to a config file (default: ~/.gospeak.json)")
 	fs.BoolVar(&local, "local", false, "Play on this machine even when a device is listening over S3")
 	fs.BoolVar(&relayOnly, "relay-only", false, "Only send to a listening device; stay silent if there is none")
+	fs.StringVar(&relayLabelFlag, "relay-label", "", "Name shown on a listening device for who is speaking (default: this directory's name)")
 	fs.StringVar(&relayCheck, "relay-check", "", "Exit 0 if a device keeps this marker fresh in the S3 bucket, 1 if not")
 	fs.BoolVar(&noConfig, "no-config", false, "Ignore the config file")
 
@@ -383,6 +385,8 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 		fmt.Fprintf(stderr, "      --loop        Make the sound effect loop seamlessly (--sfx only)\n")
 		fmt.Fprintf(stderr, "      --local       Play here even when a device is listening over S3\n")
 		fmt.Fprintf(stderr, "      --relay-only  Only send to a listening device; silent if there is none\n")
+		fmt.Fprintf(stderr, "      --relay-label Name a listening device shows for who is speaking\n")
+		fmt.Fprintf(stderr, "                    (default: the name of the current directory)\n")
 		fmt.Fprintf(stderr, "      --relay-check Exit 0 if a device keeps the named marker fresh in the\n")
 		fmt.Fprintf(stderr, "                    S3 bucket (such as \"listening\"), 1 if not\n")
 		fmt.Fprintf(stderr, "      --config      Path to a config file (default: ~/.gospeak.json)\n")
@@ -713,6 +717,15 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 		}
 	}
 
+	// Several things may be speaking to one device; it shows which. Left to
+	// itself that is the directory gospeak was run in, which for a tool run by
+	// a coding assistant is the project it is working on.
+	if relayLabelFlag == "" {
+		if dir, err := os.Getwd(); err == nil {
+			relayLabelFlag = filepath.Base(dir)
+		}
+	}
+
 	var text string
 	textRead := false
 	// Speech that would only be played, with a device listening, is sent to it
@@ -731,7 +744,7 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 			if fs.NArg() > 0 {
 				source = strings.NewReader(strings.Join(fs.Args(), " "))
 			}
-			delivered, unsent, err := relayStream(client, source, synthesizeText, stderr)
+			delivered, unsent, err := relayStream(client, relayLabelFlag, source, synthesizeText, stderr)
 			if err != nil {
 				fmt.Fprintf(stderr, "Error sending to the listening device: %v\n", err)
 				return 1
@@ -861,7 +874,7 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 	if output == "" || speak {
 		// A device that has said it is listening gets the audio instead of
 		// this machine's speakers. Anything short of it arriving plays here.
-		if cfg.S3 != nil && !local && relayToListener(cfg.S3, audioData, stderr, getenv) {
+		if cfg.S3 != nil && !local && relayToListener(cfg.S3, relayLabelFlag, audioData, stderr, getenv) {
 			return 0
 		}
 		if err := playAudioFn(audioData); err != nil {

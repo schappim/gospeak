@@ -179,6 +179,11 @@ ten seconds (gospeak removes it again first, so it cannot play twice).
 `--local` plays locally whatever the bucket says, and `-o` without `-s` never
 relays.
 
+Each clip's name also carries a label after a dot, such as
+`clips/<time>-<random>.myproject-000.mp3`, so a device hearing from several
+places can show which one is speaking. It is the name of the directory gospeak
+was run in unless `--relay-label NAME` says otherwise.
+
 Two flags are for scripts:
 
 - `--relay-only` sends to a listening device or stays silent. Nothing plays
@@ -419,6 +424,7 @@ gospeak -p elevenlabs -m eleven_turbo_v2_5 "Turbo model"
 | `--loop` | - | Make the sound effect loop seamlessly (`--sfx` only) | `false` |
 | `--local` | - | Play here even when a device is listening over S3 | `false` |
 | `--relay-only` | - | Only send to a listening device; silent if there is none | `false` |
+| `--relay-label` | - | Name a listening device shows for who is speaking | current directory |
 | `--relay-check` | - | Exit 0 if a device keeps the named marker fresh in the bucket | - |
 | `--config` | - | Path to a config file | `~/.gospeak.json` |
 | `--no-config` | - | Ignore the config file | `false` |

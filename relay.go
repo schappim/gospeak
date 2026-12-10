@@ -244,11 +244,36 @@ func (c *relayClient) listenerWaiting() (bool, error) {
 	return c.markerFresh(relayListeningKey)
 }
 
-func newClipKey(now time.Time) string {
+// newClipStem names one message: millisecond time first, so a listing returns
+// clips in the order sent, then something random, then after a dot a label
+// saying who is speaking, for the device to show.
+func newClipStem(now time.Time, label string) string {
 	random := make([]byte, 4)
 	rand.Read(random)
-	// Millisecond time first, so a listing returns clips in the order sent.
-	return fmt.Sprintf("%s%013d-%s.mp3", relayClipPrefix, now.UnixMilli(), hex.EncodeToString(random))
+	stem := fmt.Sprintf("%s%013d-%s", relayClipPrefix, now.UnixMilli(), hex.EncodeToString(random))
+	if label = relayLabel(label); label != "" {
+		stem += "." + label
+	}
+	return stem
+}
+
+// relayLabel reduces a label to what is safe in an object name and cannot be
+// mistaken for the rest of it: lower-case letters, digits, hyphens and underscores.
+func relayLabel(label string) string {
+	var out strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(label)) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_':
+			out.WriteRune(r)
+		default:
+			out.WriteByte('-')
+		}
+	}
+	cleaned := strings.Trim(out.String(), "-")
+	if len(cleaned) > 40 {
+		cleaned = cleaned[:40]
+	}
+	return cleaned
 }
 
 func (c *relayClient) upload(key string, audio []byte) error {
@@ -285,7 +310,7 @@ func (c *relayClient) collected(key string) bool {
 // relayToListener sends the audio to a listening device and reports whether it
 // got there. False always means "play it here": a relay that cannot be reached
 // must never be the reason nothing was heard.
-func relayToListener(cfg *relayConfig, audio []byte, stderr io.Writer, getenv func(string) string) bool {
+func relayToListener(cfg *relayConfig, label string, audio []byte, stderr io.Writer, getenv func(string) string) bool {
 	client, err := newRelayClient(cfg, getenv)
 	if err != nil {
 		fmt.Fprintf(stderr, "Warning: S3 relay skipped: %v\n", err)
@@ -300,7 +325,7 @@ func relayToListener(cfg *relayConfig, audio []byte, stderr io.Writer, getenv fu
 	if !waiting {
 		return false
 	}
-	key := newClipKey(time.Now())
+	key := newClipStem(time.Now(), label) + ".mp3"
 	if err := client.upload(key, audio); err != nil {
 		fmt.Fprintf(stderr, "Warning: could not send to the listening device, playing here: %v\n", err)
 		return false
@@ -368,7 +393,7 @@ type streamJob struct {
 // It reports whether the device got it. If the device never collects the first
 // piece, nothing has been heard yet: the whole text is handed back so it can be
 // spoken here instead.
-func relayStream(c *relayClient, src io.Reader, synth func(string) ([]byte, error), stderr io.Writer) (delivered bool, text string, err error) {
+func relayStream(c *relayClient, label string, src io.Reader, synth func(string) ([]byte, error), stderr io.Writer) (delivered bool, text string, err error) {
 	started := time.Now()
 	jobs := make(chan *streamJob, 256)
 	var whole strings.Builder
@@ -421,7 +446,7 @@ func relayStream(c *relayClient, src io.Reader, synth func(string) ([]byte, erro
 	}()
 
 	// One name stem for the whole message, so its pieces sort together and in order.
-	stem := strings.TrimSuffix(newClipKey(started), ".mp3")
+	stem := newClipStem(started, label)
 	sent := 0
 	var firstHeard time.Duration
 	for job := range jobs {
