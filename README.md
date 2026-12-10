@@ -144,6 +144,38 @@ gospeak --no-config "Hello"
 `~/.gospeak.json` is perfectly normal and silently ignored; a file you named
 explicitly is expected to exist.
 
+### Playing on another device (S3)
+
+gospeak plays on the machine it runs on, which is no use when you are driving
+that machine from a phone somewhere else. Name an S3 bucket in the config file
+and a device that is listening gets the audio instead:
+
+```json
+{
+  "s3": { "bucket": "my-gospeak-relay", "region": "ap-southeast-2", "profile": "gospeak" }
+}
+```
+
+S3 cannot push to a device, so the two sides leave each other small objects:
+
+- The device writes an object called `listening` every 15 seconds while it wants audio.
+- If that object is under 45 seconds old (by S3's own clock), gospeak uploads the
+  MP3 as `clips/<time>-<random>.mp3` and does not play it locally.
+- The device lists `clips/`, downloads what it finds, and deletes it. The delete
+  is how gospeak knows it arrived.
+
+Anything else plays locally as usual: no `listening` object, a stale one, no
+credentials, S3 out of reach, a failed upload, or a clip nobody collects within
+ten seconds (gospeak removes it again first, so it cannot play twice).
+`--local` plays locally whatever the bucket says, and `-o` without `-s` never
+relays.
+
+Keys come from the AWS profile named in `"profile"` (in `~/.aws/credentials`),
+or without one from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, then the
+`AWS_PROFILE` or `default` profile. They need `s3:GetObject`, `s3:PutObject` and
+`s3:DeleteObject` on the bucket's objects and `s3:ListBucket` on the bucket.
+A lifecycle rule that expires objects after a day keeps the bucket tidy.
+
 ### Notes
 
 - **API keys do not go in the config file.** They stay in environment variables
@@ -367,6 +399,7 @@ gospeak -p elevenlabs -m eleven_turbo_v2_5 "Turbo model"
 | `--duration` | `-d` | Sound effect length in seconds, 0.5-30, or 0 for auto (`--sfx` only) | model decides |
 | `--influence` | - | Prompt adherence, 0.0-1.0 (`--sfx` only) | `0.3` |
 | `--loop` | - | Make the sound effect loop seamlessly (`--sfx` only) | `false` |
+| `--local` | - | Play here even when a device is listening over S3 | `false` |
 | `--config` | - | Path to a config file | `~/.gospeak.json` |
 | `--no-config` | - | Ignore the config file | `false` |
 | `--help` | `-h` | Show help message | - |

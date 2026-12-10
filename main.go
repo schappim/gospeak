@@ -205,6 +205,8 @@ type config struct {
 	Model     string                    `json:"model,omitempty"`
 	Speed     *float64                  `json:"speed,omitempty"`
 	Providers map[string]providerConfig `json:"providers,omitempty"`
+	// S3 names a bucket a listening device collects audio from; see relay.go.
+	S3 *relayConfig `json:"s3,omitempty"`
 
 	// path records where these settings were read from so an invalid value can
 	// point at the file that needs editing. Unexported, so encoding/json
@@ -273,6 +275,11 @@ func loadConfig(flagPath string, getenv func(string) string) (*config, error) {
 		}
 		cfg.Providers = byProvider
 	}
+	if cfg.S3 != nil {
+		if err := cfg.S3.validate(); err != nil {
+			return nil, fmt.Errorf("config %s: %w", path, err)
+		}
+	}
 
 	return cfg, nil
 }
@@ -316,6 +323,7 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 		promptInfluence float64
 		loop            bool
 		configFile      string
+		local           bool
 		noConfig        bool
 	)
 
@@ -346,6 +354,7 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 	fs.Float64Var(&promptInfluence, "influence", defaultPromptInfluence, "How closely the sound effect follows the prompt, 0.0-1.0")
 	fs.BoolVar(&loop, "loop", false, "Generate a seamlessly looping sound effect")
 	fs.StringVar(&configFile, "config", "", "Path to a config file (default: ~/.gospeak.json)")
+	fs.BoolVar(&local, "local", false, "Play on this machine even when a device is listening over S3")
 	fs.BoolVar(&noConfig, "no-config", false, "Ignore the config file")
 
 	fs.Usage = func() {
@@ -368,6 +377,7 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 		fmt.Fprintf(stderr, "                    omit or pass 0 to let the model decide)\n")
 		fmt.Fprintf(stderr, "      --influence   Prompt adherence, 0.0-1.0 (--sfx only)\n")
 		fmt.Fprintf(stderr, "      --loop        Make the sound effect loop seamlessly (--sfx only)\n")
+		fmt.Fprintf(stderr, "      --local       Play here even when a device is listening over S3\n")
 		fmt.Fprintf(stderr, "      --config      Path to a config file (default: ~/.gospeak.json)\n")
 		fmt.Fprintf(stderr, "      --no-config   Ignore the config file\n")
 		fmt.Fprintf(stderr, "  -h, --help        Show this help message\n\n")
@@ -422,6 +432,13 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 		fmt.Fprintf(stderr, "    }\n")
 		fmt.Fprintf(stderr, "  A \"providers\" entry beats the file-wide setting for that provider.\n")
 		fmt.Fprintf(stderr, "  Point elsewhere with --config <path> or GOSPEAK_CONFIG.\n\n")
+
+		fmt.Fprintf(stderr, "Playing on another device (S3):\n")
+		fmt.Fprintf(stderr, "  Add  \"s3\": { \"bucket\": \"...\", \"region\": \"...\", \"profile\": \"...\" }\n")
+		fmt.Fprintf(stderr, "  to the config file. While a device keeps a fresh \"listening\" object in\n")
+		fmt.Fprintf(stderr, "  the bucket, audio is uploaded under clips/ for it to collect instead of\n")
+		fmt.Fprintf(stderr, "  playing here. No listener, or any failure, plays here as usual.\n")
+		fmt.Fprintf(stderr, "  Keys come from the named AWS profile, or the usual AWS environment.\n\n")
 
 		fmt.Fprintf(stderr, "Examples:\n")
 		fmt.Fprintf(stderr, "  gospeak \"Hello, world!\"\n")
@@ -752,6 +769,11 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 	}
 
 	if output == "" || speak {
+		// A device that has said it is listening gets the audio instead of
+		// this machine's speakers. Anything short of it arriving plays here.
+		if cfg.S3 != nil && !local && relayToListener(cfg.S3, audioData, stderr, getenv) {
+			return 0
+		}
 		if err := playAudioFn(audioData); err != nil {
 			fmt.Fprintf(stderr, "Error playing audio: %v\n", err)
 			return 1
