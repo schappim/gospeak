@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +23,7 @@ type fakeBucket struct {
 	// failPut makes uploads fail, as a bucket that has gone away would.
 	failPut  bool
 	requests []string
+	taken    []string
 }
 
 func newFakeBucket() *fakeBucket {
@@ -50,6 +52,7 @@ func (b *fakeBucket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			b.written[key] = time.Now()
 		} else {
 			b.objects["collected"] = body
+			b.taken = append(b.taken, key+"="+string(body))
 		}
 	case http.MethodHead:
 		if _, ok := b.objects[key]; !ok {
@@ -268,5 +271,106 @@ func TestLoadAWSCredentials_ReadsTheNamedProfile(t *testing.T) {
 	creds, err = loadAWSCredentials("", env)
 	if err != nil || creds.keyID != "ENV" {
 		t.Fatalf("with no profile the environment should win, got %+v, %v", creds, err)
+	}
+}
+
+func TestNextPiece_CutsAtSentenceEnds(t *testing.T) {
+	piece, rest, ok := nextPiece("It works. The rest is longer and carries on", streamFirstMin, false)
+	if ok {
+		t.Fatalf("a nine-character opener should wait for more, got %q", piece)
+	}
+	piece, rest, ok = nextPiece("The upload now retries. The rest is longer and carries on", streamFirstMin, false)
+	if !ok || piece != "The upload now retries." || rest != " The rest is longer and carries on" {
+		t.Fatalf("got %q / %q / %v", piece, rest, ok)
+	}
+	if _, _, ok := nextPiece("no sentence end yet", 1, false); ok {
+		t.Fatal("unfinished text must wait for more")
+	}
+	if piece, _, ok := nextPiece("  the tail  ", streamLaterMin, true); !ok || piece != "the tail" {
+		t.Fatalf("at the end the remainder is the last piece, got %q %v", piece, ok)
+	}
+	if _, _, ok := nextPiece("version 0.8.0 is out", 1, false); ok {
+		t.Fatal("a full stop inside a number is not a sentence end")
+	}
+}
+
+// echoSpeech answers each synthesis request with the text it was sent, so a
+// test can see which words went into which clip.
+func echoSpeech(t *testing.T) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body OpenAITTSRequest
+		json.NewDecoder(r.Body).Decode(&body)
+		w.Write([]byte(body.Input))
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(swapURL(&openAIAPIURL, server.URL))
+}
+
+func TestRelay_StreamsSentencesAsSeparateClipsInOrder(t *testing.T) {
+	bucket := newFakeBucket()
+	bucket.collect = true
+	bucket.put(relayListeningKey, time.Second)
+	config, played := relayHarness(t, bucket)
+	echoSpeech(t)
+
+	long := strings.Repeat("This sentence pads the second piece out. ", 5)
+	code, stderr := runCLI(t, []string{"--config", config}, "The upload now retries. "+long+"And this is the end.", envMap(relayEnv))
+	if code != 0 || len(*played) != 0 {
+		t.Fatalf("code=%d played=%d, stderr=%q", code, len(*played), stderr)
+	}
+	if len(bucket.taken) != 3 {
+		t.Fatalf("want 3 clips, got %d: %v", len(bucket.taken), bucket.taken)
+	}
+	wantEnds := []string{"-000.mp3=The upload now retries.", "pads the second piece out.", "And this is the end."}
+	for i, want := range wantEnds {
+		if !strings.Contains(bucket.taken[i], want) {
+			t.Errorf("clip %d = %q, want it to contain %q", i, bucket.taken[i], want)
+		}
+	}
+	if !strings.Contains(stderr, "3 parts") {
+		t.Errorf("expected the part count in %q", stderr)
+	}
+}
+
+func TestRelay_StreamNotCollectedSpeaksTheWholeTextHereOnce(t *testing.T) {
+	bucket := newFakeBucket()
+	bucket.put(relayListeningKey, time.Second) // listening, never collects
+	config, played := relayHarness(t, bucket)
+	echoSpeech(t)
+
+	text := "The upload now retries. " + strings.Repeat("This sentence pads the second piece out. ", 5)
+	code, stderr := runCLI(t, []string{"--config", config}, text, envMap(relayEnv))
+	if code != 0 || len(*played) != 1 {
+		t.Fatalf("code=%d played=%d, want 0 and 1, stderr=%q", code, len(*played), stderr)
+	}
+	if got := string((*played)[0]); got != strings.TrimSpace(text) {
+		t.Fatalf("played %q, want the whole text", got)
+	}
+	if bucket.clips() != 0 {
+		t.Fatal("a clip was left in the bucket")
+	}
+}
+
+func TestRelay_RelayOnlyStaysSilentWithNoListener(t *testing.T) {
+	bucket := newFakeBucket()
+	config, played := relayHarness(t, bucket)
+
+	code, stderr := runCLI(t, []string{"--config", config, "--relay-only", "hello there."}, "", envMap(relayEnv))
+	if code != 0 || len(*played) != 0 {
+		t.Fatalf("code=%d played=%d, want 0 and 0, stderr=%q", code, len(*played), stderr)
+	}
+}
+
+func TestRelay_CheckReportsAFreshMarker(t *testing.T) {
+	bucket := newFakeBucket()
+	bucket.put("speaking", time.Second)
+	bucket.put("stale", time.Hour)
+	config, _ := relayHarness(t, bucket)
+
+	for marker, want := range map[string]int{"speaking": 0, "stale": 1, "absent": 1} {
+		if code, stderr := runCLI(t, []string{"--config", config, "--relay-check", marker}, "", envMap(relayEnv)); code != want {
+			t.Errorf("--relay-check %s = %d, want %d (%q)", marker, code, want, stderr)
+		}
 	}
 }

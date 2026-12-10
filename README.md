@@ -164,11 +164,29 @@ S3 cannot push to a device, so the two sides leave each other small objects:
 - The device lists `clips/`, downloads what it finds, and deletes it. The delete
   is how gospeak knows it arrived.
 
+To be heard quickly, speech is sent a piece at a time. The text is cut at
+sentence ends, the pieces are synthesised side by side, and each is uploaded as
+soon as it and everything before it is ready, as `clips/<time>-<random>-000.mp3`,
+`-001.mp3` and so on. The first piece is a single sentence, so it arrives in
+about the time one short request takes; a device that plays clips in name order
+plays the message straight through. Text piped in is cut as it arrives, so a
+program still writing can be heard saying its first sentence while it works out
+the rest. (`-o` with `-s`, and `--all`, still send one finished file.)
+
 Anything else plays locally as usual: no `listening` object, a stale one, no
 credentials, S3 out of reach, a failed upload, or a clip nobody collects within
 ten seconds (gospeak removes it again first, so it cannot play twice).
 `--local` plays locally whatever the bucket says, and `-o` without `-s` never
 relays.
+
+Two flags are for scripts:
+
+- `--relay-only` sends to a listening device or stays silent. Nothing plays
+  locally, whatever happens.
+- `--relay-check NAME` speaks nothing. It exits 0 if a device is keeping an
+  object called `NAME` fresh in the bucket, and 1 if not. `listening` is the
+  one gospeak itself reads; a device can keep others to say more about what it
+  wants.
 
 Keys come from the AWS profile named in `"profile"` (in `~/.aws/credentials`),
 or without one from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, then the
@@ -400,6 +418,8 @@ gospeak -p elevenlabs -m eleven_turbo_v2_5 "Turbo model"
 | `--influence` | - | Prompt adherence, 0.0-1.0 (`--sfx` only) | `0.3` |
 | `--loop` | - | Make the sound effect loop seamlessly (`--sfx` only) | `false` |
 | `--local` | - | Play here even when a device is listening over S3 | `false` |
+| `--relay-only` | - | Only send to a listening device; silent if there is none | `false` |
+| `--relay-check` | - | Exit 0 if a device keeps the named marker fresh in the bucket | - |
 | `--config` | - | Path to a config file | `~/.gospeak.json` |
 | `--no-config` | - | Ignore the config file | `false` |
 | `--help` | `-h` | Show help message | - |

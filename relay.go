@@ -46,7 +46,7 @@ var (
 	// How long a clip may sit in the bucket before gospeak takes it back and
 	// plays it here instead. The phone looks every two seconds.
 	relayPickupWait   = 10 * time.Second
-	relayPollInterval = 500 * time.Millisecond
+	relayPollInterval = 200 * time.Millisecond
 	// Asking whether anyone is listening happens before every local playback,
 	// so it must never hold one up for long.
 	relayCheckTimeout  = 3 * time.Second
@@ -241,25 +241,7 @@ func (c *relayClient) do(method, key string, body []byte, contentType string, ti
 // written against when S3 answered — so a wrong clock here or on the phone
 // cannot make a dead marker look alive.
 func (c *relayClient) listenerWaiting() (bool, error) {
-	resp, err := c.do(http.MethodHead, relayListeningKey, nil, "", relayCheckTimeout)
-	if err != nil {
-		return false, err
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		return false, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("S3 answered %d to the listening check", resp.StatusCode)
-	}
-	written, err := http.ParseTime(resp.Header.Get("Last-Modified"))
-	if err != nil {
-		return false, fmt.Errorf("listening marker has no usable date: %w", err)
-	}
-	answered, err := http.ParseTime(resp.Header.Get("Date"))
-	if err != nil {
-		return false, fmt.Errorf("S3 response has no usable date: %w", err)
-	}
-	return answered.Sub(written) < relayFreshness, nil
+	return c.markerFresh(relayListeningKey)
 }
 
 func newClipKey(now time.Time) string {
@@ -304,12 +286,11 @@ func (c *relayClient) collected(key string) bool {
 // got there. False always means "play it here": a relay that cannot be reached
 // must never be the reason nothing was heard.
 func relayToListener(cfg *relayConfig, audio []byte, stderr io.Writer, getenv func(string) string) bool {
-	creds, err := loadAWSCredentials(cfg.Profile, getenv)
+	client, err := newRelayClient(cfg, getenv)
 	if err != nil {
 		fmt.Fprintf(stderr, "Warning: S3 relay skipped: %v\n", err)
 		return false
 	}
-	client := &relayClient{base: relayEndpoint(cfg.Bucket, cfg.Region), region: cfg.Region, creds: creds, now: time.Now}
 
 	waiting, err := client.listenerWaiting()
 	if err != nil {
@@ -330,4 +311,188 @@ func relayToListener(cfg *relayConfig, audio []byte, stderr io.Writer, getenv fu
 	}
 	fmt.Fprintln(stderr, "Played on the listening device")
 	return true
+}
+
+// Streaming to a listening device.
+//
+// Sending one finished MP3 means nothing is heard until every word has been
+// synthesised, which for a minute of speech is most of ten seconds. A listener
+// collects clips in name order and plays them back to back, so instead the text
+// is cut at sentence ends, the pieces are synthesised side by side, and each is
+// uploaded as soon as it and everything before it is ready. The first piece is
+// a single sentence, so it is on its way in about the time one short request
+// takes. Text arriving on stdin is cut as it arrives: a program still writing
+// its sentences can be heard saying the first while it works out the last.
+
+const (
+	// A first piece shorter than this is too small to be worth a clip of its own.
+	streamFirstMin = 20
+	// Later pieces run to the first sentence end past this, so the voice keeps
+	// its flow across a few sentences rather than restarting on every one.
+	streamLaterMin = 160
+	// Pieces synthesised at once.
+	streamParallel = 4
+)
+
+// nextPiece cuts the next piece to speak off the front of pending: everything
+// up to the first sentence end at or after min characters. With nothing more
+// to come, whatever is left is the last piece.
+func nextPiece(pending string, min int, finished bool) (piece, rest string, ok bool) {
+	for i := 0; i < len(pending)-1; i++ {
+		if i+1 < min {
+			continue
+		}
+		end := pending[i] == '.' || pending[i] == '!' || pending[i] == '?'
+		next := pending[i+1]
+		if end && (next == ' ' || next == '\n' || next == '\t' || next == '\r') {
+			if piece := strings.TrimSpace(pending[:i+1]); piece != "" {
+				return piece, pending[i+1:], true
+			}
+		}
+	}
+	if finished {
+		if piece := strings.TrimSpace(pending); piece != "" {
+			return piece, "", true
+		}
+	}
+	return "", pending, false
+}
+
+type streamJob struct {
+	done  chan struct{}
+	audio []byte
+	err   error
+}
+
+// relayStream reads text, and sends it to the listening device piece by piece.
+// It reports whether the device got it. If the device never collects the first
+// piece, nothing has been heard yet: the whole text is handed back so it can be
+// spoken here instead.
+func relayStream(c *relayClient, src io.Reader, synth func(string) ([]byte, error), stderr io.Writer) (delivered bool, text string, err error) {
+	started := time.Now()
+	jobs := make(chan *streamJob, 256)
+	var whole strings.Builder
+	var readErr error
+	slots := make(chan struct{}, streamParallel)
+
+	go func() {
+		defer close(jobs)
+		emit := func(piece string) {
+			job := &streamJob{done: make(chan struct{})}
+			jobs <- job
+			go func() {
+				slots <- struct{}{}
+				job.audio, job.err = synth(piece)
+				<-slots
+				close(job.done)
+			}()
+		}
+		pending, first := "", true
+		cut := func(finished bool) {
+			for {
+				min := streamLaterMin
+				if first {
+					min = streamFirstMin
+				}
+				piece, rest, ok := nextPiece(pending, min, finished)
+				if !ok {
+					return
+				}
+				pending, first = rest, false
+				emit(piece)
+			}
+		}
+		buffer := make([]byte, 4096)
+		for {
+			n, err := src.Read(buffer)
+			if n > 0 {
+				whole.Write(buffer[:n])
+				pending += string(buffer[:n])
+				cut(false)
+			}
+			if err != nil {
+				if err != io.EOF {
+					readErr = err
+				}
+				cut(true)
+				return
+			}
+		}
+	}()
+
+	// One name stem for the whole message, so its pieces sort together and in order.
+	stem := strings.TrimSuffix(newClipKey(started), ".mp3")
+	sent := 0
+	var firstHeard time.Duration
+	for job := range jobs {
+		<-job.done
+		if job.err != nil {
+			for range jobs { // let the reader finish
+			}
+			if sent == 0 {
+				return false, whole.String(), nil // nothing heard yet: the usual path reports the error
+			}
+			return false, "", fmt.Errorf("after %d parts: %w", sent, job.err)
+		}
+		key := fmt.Sprintf("%s-%03d.mp3", stem, sent)
+		if err := c.upload(key, job.audio); err != nil {
+			for range jobs {
+			}
+			if sent == 0 {
+				fmt.Fprintf(stderr, "Warning: could not send to the listening device, playing here: %v\n", err)
+				return false, whole.String(), nil
+			}
+			return false, "", fmt.Errorf("after %d parts: %w", sent, err)
+		}
+		if sent == 0 {
+			if !c.collected(key) {
+				for range jobs {
+				}
+				fmt.Fprintln(stderr, "The listening device did not collect the audio, playing here")
+				return false, whole.String(), nil
+			}
+			firstHeard = time.Since(started)
+		}
+		sent++
+	}
+	if readErr != nil {
+		return false, "", fmt.Errorf("reading stdin: %w", readErr)
+	}
+	if sent == 0 {
+		return false, "", nil // no text at all
+	}
+	fmt.Fprintf(stderr, "Played on the listening device (%d parts, first collected after %.1fs)\n", sent, firstHeard.Seconds())
+	return true, "", nil
+}
+
+// newRelayClient builds a client for the configured bucket, or explains why not.
+func newRelayClient(cfg *relayConfig, getenv func(string) string) (*relayClient, error) {
+	creds, err := loadAWSCredentials(cfg.Profile, getenv)
+	if err != nil {
+		return nil, err
+	}
+	return &relayClient{base: relayEndpoint(cfg.Bucket, cfg.Region), region: cfg.Region, creds: creds, now: time.Now}, nil
+}
+
+// markerFresh reports whether a device is keeping the named marker up to date.
+func (c *relayClient) markerFresh(name string) (bool, error) {
+	resp, err := c.do(http.MethodHead, name, nil, "", relayCheckTimeout)
+	if err != nil {
+		return false, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("S3 answered %d to the check for %q", resp.StatusCode, name)
+	}
+	written, err := http.ParseTime(resp.Header.Get("Last-Modified"))
+	if err != nil {
+		return false, fmt.Errorf("marker %q has no usable date: %w", name, err)
+	}
+	answered, err := http.ParseTime(resp.Header.Get("Date"))
+	if err != nil {
+		return false, fmt.Errorf("S3 response has no usable date: %w", err)
+	}
+	return answered.Sub(written) < relayFreshness, nil
 }

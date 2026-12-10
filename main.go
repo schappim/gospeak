@@ -324,6 +324,8 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 		loop            bool
 		configFile      string
 		local           bool
+		relayOnly       bool
+		relayCheck      string
 		noConfig        bool
 	)
 
@@ -355,6 +357,8 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 	fs.BoolVar(&loop, "loop", false, "Generate a seamlessly looping sound effect")
 	fs.StringVar(&configFile, "config", "", "Path to a config file (default: ~/.gospeak.json)")
 	fs.BoolVar(&local, "local", false, "Play on this machine even when a device is listening over S3")
+	fs.BoolVar(&relayOnly, "relay-only", false, "Only send to a listening device; stay silent if there is none")
+	fs.StringVar(&relayCheck, "relay-check", "", "Exit 0 if a device keeps this marker fresh in the S3 bucket, 1 if not")
 	fs.BoolVar(&noConfig, "no-config", false, "Ignore the config file")
 
 	fs.Usage = func() {
@@ -378,6 +382,9 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 		fmt.Fprintf(stderr, "      --influence   Prompt adherence, 0.0-1.0 (--sfx only)\n")
 		fmt.Fprintf(stderr, "      --loop        Make the sound effect loop seamlessly (--sfx only)\n")
 		fmt.Fprintf(stderr, "      --local       Play here even when a device is listening over S3\n")
+		fmt.Fprintf(stderr, "      --relay-only  Only send to a listening device; silent if there is none\n")
+		fmt.Fprintf(stderr, "      --relay-check Exit 0 if a device keeps the named marker fresh in the\n")
+		fmt.Fprintf(stderr, "                    S3 bucket (such as \"listening\"), 1 if not\n")
 		fmt.Fprintf(stderr, "      --config      Path to a config file (default: ~/.gospeak.json)\n")
 		fmt.Fprintf(stderr, "      --no-config   Ignore the config file\n")
 		fmt.Fprintf(stderr, "  -h, --help        Show this help message\n\n")
@@ -484,6 +491,32 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 			return 1
 		}
 		cfg = loaded
+	}
+
+	// A question about the bucket, not a request to speak: answered before
+	// anything that needs a provider or a key.
+	if relayCheck != "" {
+		if cfg.S3 == nil {
+			return 1
+		}
+		client, err := newRelayClient(cfg.S3, getenv)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1
+		}
+		fresh, err := client.markerFresh(relayCheck)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1
+		}
+		if !fresh {
+			return 1
+		}
+		return 0
+	}
+	if relayOnly && (cfg.S3 == nil || local) {
+		fmt.Fprintln(stderr, "Error: --relay-only needs an \"s3\" block in the config file, and cannot be combined with --local")
+		return 1
 	}
 
 	// A provider named in the config file is a default like any other: -p still
@@ -660,16 +693,73 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 		}
 	}
 
-	var text string
-	if fs.NArg() > 0 {
-		text = strings.TrimSpace(strings.Join(fs.Args(), " "))
-	} else {
-		data, err := io.ReadAll(stdin)
-		if err != nil {
-			fmt.Fprintf(stderr, "Error reading stdin: %v\n", err)
-			return 1
+	// synthesizeText turns text into audio with the chosen provider.
+	synthesizeText := func(text string) ([]byte, error) {
+		switch provider {
+		case "elevenlabs":
+			voiceID := resolveElevenLabsVoice(voice)
+			return synthesizeChunked(text, func(chunk string) ([]byte, error) {
+				return synthesizeElevenLabs(apiKey, model, voiceID, chunk, speed, stability, similarityBoost)
+			})
+		case "deepgram":
+			voiceModel := resolveDeepgramVoice(voice)
+			return synthesizeChunked(text, func(chunk string) ([]byte, error) {
+				return synthesizeDeepgram(apiKey, voiceModel, chunk)
+			})
+		default:
+			return synthesizeChunked(text, func(chunk string) ([]byte, error) {
+				return synthesizeOpenAI(apiKey, model, voice, chunk, speed)
+			})
 		}
-		text = strings.TrimSpace(string(data))
+	}
+
+	var text string
+	textRead := false
+	// Speech that would only be played, with a device listening, is sent to it
+	// sentence by sentence as it is made rather than as one finished file.
+	if cfg.S3 != nil && !local && !sfx && !allFlag && output == "" {
+		client, err := newRelayClient(cfg.S3, getenv)
+		waiting := false
+		if err == nil {
+			waiting, err = client.listenerWaiting()
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "Warning: S3 relay skipped: %v\n", err)
+		}
+		if waiting {
+			var source io.Reader = stdin
+			if fs.NArg() > 0 {
+				source = strings.NewReader(strings.Join(fs.Args(), " "))
+			}
+			delivered, unsent, err := relayStream(client, source, synthesizeText, stderr)
+			if err != nil {
+				fmt.Fprintf(stderr, "Error sending to the listening device: %v\n", err)
+				return 1
+			}
+			if delivered {
+				return 0
+			}
+			// Nothing was heard there: carry on and say all of it here.
+			text, textRead = strings.TrimSpace(unsent), true
+			local = true // the device has had its chance; do not offer it again
+		}
+		if relayOnly && !(textRead && text == "") {
+			fmt.Fprintln(stderr, "No device took the audio; --relay-only, so staying silent")
+			return 0
+		}
+	}
+
+	if !textRead {
+		if fs.NArg() > 0 {
+			text = strings.TrimSpace(strings.Join(fs.Args(), " "))
+		} else {
+			data, err := io.ReadAll(stdin)
+			if err != nil {
+				fmt.Fprintf(stderr, "Error reading stdin: %v\n", err)
+				return 1
+			}
+			text = strings.TrimSpace(string(data))
+		}
 	}
 
 	if text == "" {
